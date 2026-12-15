@@ -10,8 +10,6 @@ services:
       GUNICORN_TIMEOUT: ${GUNICORN_TIMEOUT:-120}
       GUNICORN_WORKERS: ${GUNICORN_WORKERS:-2}
     image: ${CUSTOM_IMAGE:-frappe/erpnext}:${CUSTOM_TAG:-${ERPNEXT_VERSION:-v16.63.0}}
-    platform: linux/amd64
-    pull_policy: ${PULL_POLICY:-always}
     restart: ${RESTART_POLICY:-unless-stopped}
     volumes:
       - sites:/home/frappe/frappe-bench/sites
@@ -46,9 +44,52 @@ services:
       REDIS_QUEUE: ${REDIS_QUEUE:-redis-queue:6379}
       SOCKETIO_PORT: "9000"
     image: ${CUSTOM_IMAGE:-frappe/erpnext}:${CUSTOM_TAG:-${ERPNEXT_VERSION:-v16.63.0}}
-    platform: linux/amd64
-    pull_policy: ${PULL_POLICY:-always}
     restart: on-failure
+    volumes:
+      - sites:/home/frappe/frappe-bench/sites
+
+  create-site:
+    command:
+      - bash
+      - -c
+      - >-
+        if [ -z "$$SITE_NAME" ] || [ -z "$$ADMIN_PASSWORD" ]; then
+          echo "[create-site] SITE_NAME and ADMIN_PASSWORD are not both set; skipping site creation.";
+          exit 0;
+        fi;
+        case "$$SITE_NAME" in *[!A-Za-z0-9.-]*|.*|*.) echo "[create-site] SITE_NAME must be a bare hostname such as erp.example.com" >&2; exit 1;; esac;
+        if [ -d "sites/$$SITE_NAME" ]; then
+          if [ -f "sites/$$SITE_NAME/site_config.json" ]; then
+            echo "[create-site] Site $$SITE_NAME already exists; skipping.";
+            exit 0;
+          fi;
+          echo "[create-site] sites/$$SITE_NAME exists without site_config.json; refusing to overwrite it. Remove the incomplete site directory and redeploy." >&2;
+          exit 1;
+        fi;
+        wait-for-it -t 120 db:3306;
+        wait-for-it -t 120 redis-cache:6379;
+        wait-for-it -t 120 redis-queue:6379;
+        echo "[create-site] Creating ERPNext site $$SITE_NAME";
+        bench new-site --mariadb-user-host-login-scope=% --db-root-username=root --db-root-password="$$DB_ROOT_PASSWORD" --admin-password="$$ADMIN_PASSWORD" --install-app erpnext --set-default "$$SITE_NAME";
+    depends_on:
+      configurator:
+        condition: service_completed_successfully
+        required: true
+      db:
+        condition: service_healthy
+        required: true
+      redis-cache:
+        condition: service_started
+        required: true
+      redis-queue:
+        condition: service_started
+        required: true
+    environment:
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+      DB_ROOT_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in OpenShip}
+      SITE_NAME: ${SITE_NAME:-}
+    image: ${CUSTOM_IMAGE:-frappe/erpnext}:${CUSTOM_TAG:-${ERPNEXT_VERSION:-v16.63.0}}
+    restart: "no"
     volumes:
       - sites:/home/frappe/frappe-bench/sites
 
@@ -99,13 +140,49 @@ services:
       UPSTREAM_REAL_IP_HEADER: ${UPSTREAM_REAL_IP_HEADER:-X-Forwarded-For}
       UPSTREAM_REAL_IP_RECURSIVE: ${UPSTREAM_REAL_IP_RECURSIVE:-off}
     image: ${CUSTOM_IMAGE:-frappe/erpnext}:${CUSTOM_TAG:-${ERPNEXT_VERSION:-v16.63.0}}
-    platform: linux/amd64
     ports:
       - "127.0.0.1:${HTTP_PUBLISH_PORT:-8080}:${NGINX_LISTEN_PORT:-8080}"
-    pull_policy: ${PULL_POLICY:-always}
     restart: ${RESTART_POLICY:-unless-stopped}
     stop_grace_period: 10s
     stop_signal: SIGQUIT
+    volumes:
+      - sites:/home/frappe/frappe-bench/sites
+
+  migrator:
+    command:
+      - bash
+      - -c
+      - >-
+        if [ "$$MIGRATE_SITES" != "true" ]; then
+          echo "[migrator] MIGRATE_SITES is not true; skipping.";
+          exit 0;
+        fi;
+        if [ -z "$$(find sites -mindepth 2 -maxdepth 2 -name site_config.json 2>/dev/null)" ]; then
+          echo "[migrator] No sites found; skipping.";
+          exit 0;
+        fi;
+        echo "[migrator] Migrating all sites";
+        bench --site all migrate;
+    depends_on:
+      configurator:
+        condition: service_completed_successfully
+        required: true
+      create-site:
+        condition: service_completed_successfully
+        required: true
+      db:
+        condition: service_healthy
+        required: true
+      redis-cache:
+        condition: service_started
+        required: true
+      redis-queue:
+        condition: service_started
+        required: true
+    environment:
+      MIGRATE_SITES: ${MIGRATE_SITES:-false}
+    image: ${CUSTOM_IMAGE:-frappe/erpnext}:${CUSTOM_TAG:-${ERPNEXT_VERSION:-v16.63.0}}
+    restart: "no"
     volumes:
       - sites:/home/frappe/frappe-bench/sites
 
@@ -116,8 +193,6 @@ services:
         condition: service_completed_successfully
         required: true
     image: ${CUSTOM_IMAGE:-frappe/erpnext}:${CUSTOM_TAG:-${ERPNEXT_VERSION:-v16.63.0}}
-    platform: linux/amd64
-    pull_policy: ${PULL_POLICY:-always}
     restart: ${RESTART_POLICY:-unless-stopped}
     volumes:
       - sites:/home/frappe/frappe-bench/sites
@@ -129,8 +204,6 @@ services:
         condition: service_completed_successfully
         required: true
     image: ${CUSTOM_IMAGE:-frappe/erpnext}:${CUSTOM_TAG:-${ERPNEXT_VERSION:-v16.63.0}}
-    platform: linux/amd64
-    pull_policy: ${PULL_POLICY:-always}
     restart: ${RESTART_POLICY:-unless-stopped}
     volumes:
       - sites:/home/frappe/frappe-bench/sites
@@ -152,8 +225,6 @@ services:
         condition: service_completed_successfully
         required: true
     image: ${CUSTOM_IMAGE:-frappe/erpnext}:${CUSTOM_TAG:-${ERPNEXT_VERSION:-v16.63.0}}
-    platform: linux/amd64
-    pull_policy: ${PULL_POLICY:-always}
     restart: ${RESTART_POLICY:-unless-stopped}
     volumes:
       - sites:/home/frappe/frappe-bench/sites
@@ -167,8 +238,6 @@ services:
         condition: service_completed_successfully
         required: true
     image: ${CUSTOM_IMAGE:-frappe/erpnext}:${CUSTOM_TAG:-${ERPNEXT_VERSION:-v16.63.0}}
-    platform: linux/amd64
-    pull_policy: ${PULL_POLICY:-always}
     restart: ${RESTART_POLICY:-unless-stopped}
     volumes:
       - sites:/home/frappe/frappe-bench/sites
