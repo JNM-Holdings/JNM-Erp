@@ -100,8 +100,8 @@ services:
       - --skip-character-set-client-handshake
       - --innodb-snapshot-isolation=OFF
     environment:
-      MARIADB_AUTO_UPGRADE: 1
-      MYSQL_ROOT_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in OpenShip}
+      MARIADB_AUTO_UPGRADE: "1"
+      MARIADB_ROOT_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in OpenShip}
     healthcheck:
       interval: 5s
       retries: 5
