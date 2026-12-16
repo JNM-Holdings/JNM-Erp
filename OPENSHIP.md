@@ -16,24 +16,24 @@
 2. Choose the destination: **Local** (the OpenShip controller host) or a **connected server**.
 3. Set these project environment variables (mark `DB_PASSWORD` and `ADMIN_PASSWORD` as secrets):
 
-   | Variable | Required | Purpose |
-   | --- | --- | --- |
-   | `DB_PASSWORD` | Yes | MariaDB root password. The deploy is blocked until it is set. |
-   | `ADMIN_PASSWORD` | For automatic site creation | ERPNext `Administrator` password. |
-   | `SITE_NAME` | For automatic site creation | Public hostname, for example `erp.example.com`. It must exactly match the hostname users open in the browser. |
+   | Variable         | Required                    | Purpose                                                                                                       |
+   | ---------------- | --------------------------- | ------------------------------------------------------------------------------------------------------------- |
+   | `DB_PASSWORD`    | Yes                         | MariaDB root password. The deploy is blocked until it is set.                                                 |
+   | `ADMIN_PASSWORD` | For automatic site creation | ERPNext `Administrator` password.                                                                             |
+   | `SITE_NAME`      | For automatic site creation | Public hostname, for example `erp.example.com`. It must exactly match the hostname users open in the browser. |
 
    Optional variables:
 
-   | Variable | Default | Purpose |
-   | --- | --- | --- |
-   | `ERPNEXT_VERSION` | `v16.63.0` | Image tag. Pinned as the default in `openship.json`. |
-   | `MIGRATE_SITES` | `false` | Set `true` for one deploy to run `bench --site all migrate`. |
-   | `CUSTOM_IMAGE`, `CUSTOM_TAG` | `frappe/erpnext` | Point the stack at a custom image built from this repository. |
-   | `FORWARDED_ALLOW_IPS` | `*` | Gunicorn forwarded-header trust. Keep `*` for this controlled stack or set a narrower list. |
-   | `GUNICORN_WORKERS`, `GUNICORN_THREADS`, `GUNICORN_TIMEOUT` | `2`, `4`, `120` | Backend tuning. |
-   | `HTTP_PUBLISH_PORT` | `8080` | Host loopback port for `frontend`. |
-   | `FRAPPE_SITE_NAME_HEADER` | `$host` | Header used to resolve the Frappe site. Leave the default so the public hostname selects the site. |
-   | `UPSTREAM_REAL_IP_ADDRESS` | `172.16.0.0/12` | CIDR OpenShip's edge uses to reach `frontend`. Set this to the actual edge source CIDR if Frappe logs all clients as the proxy address. |
+   | Variable                                                   | Default          | Purpose                                                                                                                                 |
+   | ---------------------------------------------------------- | ---------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+   | `ERPNEXT_VERSION`                                          | `v16.63.0`       | Image tag. Pinned as the default in `openship.json`.                                                                                    |
+   | `MIGRATE_SITES`                                            | `false`          | Set `true` for one deploy to run `bench --site all migrate`.                                                                            |
+   | `CUSTOM_IMAGE`, `CUSTOM_TAG`                               | `frappe/erpnext` | Point the stack at a custom image built from this repository.                                                                           |
+   | `FORWARDED_ALLOW_IPS`                                      | `*`              | Gunicorn forwarded-header trust. Keep `*` for this controlled stack or set a narrower list.                                             |
+   | `GUNICORN_WORKERS`, `GUNICORN_THREADS`, `GUNICORN_TIMEOUT` | `2`, `4`, `120`  | Backend tuning.                                                                                                                         |
+   | `HTTP_PUBLISH_PORT`                                        | `8080`           | Host loopback port for `frontend`.                                                                                                      |
+   | `FRAPPE_SITE_NAME_HEADER`                                  | `$host`          | Header used to resolve the Frappe site. Leave the default so the public hostname selects the site.                                      |
+   | `UPSTREAM_REAL_IP_ADDRESS`                                 | `172.16.0.0/12`  | CIDR OpenShip's edge uses to reach `frontend`. Set this to the actual edge source CIDR if Frappe logs all clients as the proxy address. |
 
 4. Deploy to the server.
 5. Add the domain to the **`frontend` service**, container port **8080** (for example `erp.example.com`). OpenShip verifies DNS and issues TLS. The domain must match `SITE_NAME`; `FRAPPE_SITE_NAME_HEADER=$host` uses the request hostname to find the site.
