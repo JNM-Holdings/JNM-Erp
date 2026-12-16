@@ -80,6 +80,41 @@ The image tag is frozen into each OpenShip deployment snapshot, so rollback rest
 
   `--with-files` includes uploaded public and private files, matching the repository's backup guide. The archive is written under `sites/<site>/private/backups`. Copy it to external storage, or use the repository's `push_backup.py` helper from the same container.
 
+## Adding HR & Payroll (Custom Image)
+
+This repository builds a multi-architecture custom image (`ghcr.io/jnm-holdings/jnm-erp`) from [`apps.json`](apps.json) via [`.github/workflows/build-custom-image.yml`](.github/workflows/build-custom-image.yml). It pins the exact running framework and ERPNext versions alongside Frappe HRMS:
+
+- `frappe`: `v16.65.0`
+- `erpnext`: `v16.63.0`
+- `hrms`: `v16.61.0`
+
+Published tags: `v16.63.0-hrms-v16.61.0` (pinned) and `v16-hrms` (rolling v16).
+
+### Production rollout checklist
+
+1. **Back up everything off-server first.** Run `bench --site all backup --with-files` in the `backend` terminal, download the backup files from `sites/<site>/private/backups`, and ensure your OpenShip `db-data` and `sites` volume backups are current. Rolling back the container image does not undo database schema changes made by `install-app hrms`.
+2. **Ensure GHCR image pull access.** If the `ghcr.io/jnm-holdings/jnm-erp` package on GitHub is private, either make the package public or configure GHCR registry credentials in OpenShip before deploying.
+3. **Switch OpenShip to the custom image.** In your OpenShip project environment variables, set:
+   - `CUSTOM_IMAGE=ghcr.io/jnm-holdings/jnm-erp`
+   - `CUSTOM_TAG=v16.63.0-hrms-v16.61.0`
+   - `MIGRATE_SITES=false`
+4. **Deploy.** During startup, `configurator` updates `sites/apps.txt`, `entrypoint.sh` relinks `sites/assets`, and `create-site` skips your existing site.
+5. **Install `hrms` on your live site.** Open the OpenShip service terminal on **`backend`** and run:
+
+   ```bash
+   bench --site <your-site-name> set-maintenance-mode on
+   bench --site <your-site-name> install-app hrms
+   bench --site <your-site-name> migrate
+   bench --site <your-site-name> clear-cache
+   bench --site <your-site-name> clear-website-cache
+   bench --site <your-site-name> set-maintenance-mode off
+   ```
+
+6. **Restart the stack once in OpenShip** (keeping `MIGRATE_SITES=false`) so long-lived `backend`, `queue-short`, `queue-long`, `scheduler`, and `websocket` processes load HRMS hooks and scheduled jobs.
+7. **Verify:**
+   - `bench --site <your-site-name> list-apps` lists `frappe`, `erpnext`, and `hrms`.
+   - Desk shows the **HR** and **Payroll** workspaces, and `/hrms` and `/roster` load cleanly.
+
 ## Notes
 
 - OpenShip's edge owns ports 80 and 443. This stack does not include the repository's Traefik or nginx-proxy overrides.

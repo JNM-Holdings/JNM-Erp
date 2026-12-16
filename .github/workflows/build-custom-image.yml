@@ -1,0 +1,428 @@
+name: Build Custom ERPNext + HRMS Image
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - apps.json
+      - images/layered/Containerfile
+      - resources/core/**
+      - .github/workflows/build-custom-image.yml
+  pull_request:
+    branches:
+      - main
+    paths:
+      - apps.json
+      - images/layered/Containerfile
+      - resources/core/**
+      - .github/workflows/build-custom-image.yml
+  workflow_dispatch:
+    inputs:
+      frappe_branch:
+        description: "Frappe base/build tag and branch (e.g. v16.65.0)"
+        required: false
+        type: string
+        default: v16.65.0
+      image_tag:
+        description: "Published GHCR image tag"
+        required: false
+        type: string
+        default: v16.63.0-hrms-v16.61.0
+      push:
+        description: "Push multi-arch image to GHCR"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: build-custom-image-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-verify:
+    name: Build & Verify (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Compute build metadata
+        shell: bash
+        env:
+          INPUT_FRAPPE_BRANCH: ${{ inputs.frappe_branch }}
+          INPUT_IMAGE_TAG: ${{ inputs.image_tag }}
+          INPUT_PUSH: ${{ inputs.push }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          IMAGE_NAME="ghcr.io/$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
+          FRAPPE_BRANCH="${INPUT_FRAPPE_BRANCH:-v16.65.0}"
+          IMAGE_TAG="${INPUT_IMAGE_TAG:-v16.63.0-hrms-v16.61.0}"
+          ROLLING_TAG="v16-hrms"
+          CACHE_BUST=$(printf '%s\n' "$FRAPPE_BRANCH" | cat apps.json - | sha256sum | awk '{print $1}')
+
+          mapfile -t parsed_versions < <(python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          apps = json.loads(Path("apps.json").read_text(encoding="utf-8"))
+          by_url = {app["url"].rstrip("/").rsplit("/", 1)[-1]: app["branch"] for app in apps}
+          print(by_url.get("erpnext", "").lstrip("v"))
+          print(by_url.get("hrms", "").lstrip("v"))
+          PY
+          )
+
+          EXPECTED_FRAPPE_VERSION="${FRAPPE_BRANCH#v}"
+          EXPECTED_ERPNEXT_VERSION="${parsed_versions[0]:-}"
+          EXPECTED_HRMS_VERSION="${parsed_versions[1]:-}"
+
+          SHOULD_PUSH="false"
+          if [ "$EVENT_NAME" != "pull_request" ] && [ "$INPUT_PUSH" != "false" ]; then
+            SHOULD_PUSH="true"
+          fi
+
+          {
+            echo "IMAGE_NAME=$IMAGE_NAME"
+            echo "FRAPPE_BRANCH=$FRAPPE_BRANCH"
+            echo "IMAGE_TAG=$IMAGE_TAG"
+            echo "ROLLING_TAG=$ROLLING_TAG"
+            echo "CACHE_BUST=$CACHE_BUST"
+            echo "EXPECTED_FRAPPE_VERSION=$EXPECTED_FRAPPE_VERSION"
+            echo "EXPECTED_ERPNEXT_VERSION=$EXPECTED_ERPNEXT_VERSION"
+            echo "EXPECTED_HRMS_VERSION=$EXPECTED_HRMS_VERSION"
+            echo "SHOULD_PUSH=$SHOULD_PUSH"
+          } >> "$GITHUB_ENV"
+
+      - name: Setup Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Build local test image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: images/layered/Containerfile
+          platforms: linux/${{ matrix.arch }}
+          load: true
+          tags: local/jnm-erp:test-${{ matrix.arch }}
+          build-args: |
+            FRAPPE_IMAGE_PREFIX=frappe
+            FRAPPE_PATH=https://github.com/frappe/frappe
+            FRAPPE_BRANCH=${{ env.FRAPPE_BRANCH }}
+            CACHE_BUST=${{ env.CACHE_BUST }}
+          secret-files: |
+            apps_json=apps.json
+          cache-from: type=gha,scope=jnm-erp-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=jnm-erp-${{ matrix.arch }}
+
+      - name: Verify image contents, versions, and compiled assets
+        shell: bash
+        run: |
+          docker run --rm --entrypoint bash "local/jnm-erp:test-${{ matrix.arch }}" -ec '
+            set -euo pipefail
+            for app in frappe erpnext hrms; do
+              test -d "/home/frappe/frappe-bench/apps/$app"
+            done
+            test -f /home/frappe/frappe-bench/assets/hrms/frontend/index.html
+            test -f /home/frappe/frappe-bench/apps/hrms/hrms/www/hrms.html
+            test -f /home/frappe/frappe-bench/assets/hrms/roster/index.html
+            test -f /home/frappe/frappe-bench/apps/hrms/hrms/www/roster.html
+            command -v bench
+            test -x /home/frappe/frappe-bench/env/bin/gunicorn
+            command -v nginx
+            command -v node
+            test -x /usr/lib/chromium/chromium-headless-shell
+          '
+
+          docker run --rm -i \
+            -e EXPECTED_FRAPPE_VERSION="$EXPECTED_FRAPPE_VERSION" \
+            -e EXPECTED_ERPNEXT_VERSION="$EXPECTED_ERPNEXT_VERSION" \
+            -e EXPECTED_HRMS_VERSION="$EXPECTED_HRMS_VERSION" \
+            --entrypoint /home/frappe/frappe-bench/env/bin/python \
+            "local/jnm-erp:test-${{ matrix.arch }}" - <<'PY'
+          import json
+          import os
+          import re
+          from pathlib import Path
+
+          import erpnext
+          import frappe
+          import hrms
+
+          actual = {
+              "frappe": frappe.__version__,
+              "erpnext": erpnext.__version__,
+              "hrms": hrms.__version__,
+          }
+          expected = {
+              "frappe": os.environ.get("EXPECTED_FRAPPE_VERSION", ""),
+              "erpnext": os.environ.get("EXPECTED_ERPNEXT_VERSION", ""),
+              "hrms": os.environ.get("EXPECTED_HRMS_VERSION", ""),
+          }
+          print("Installed versions:", json.dumps(actual))
+
+          semver = re.compile(r"^\d+\.\d+\.\d+")
+          for name, exp in expected.items():
+              if semver.match(exp) and actual[name] != exp:
+                  raise SystemExit(f"{name} version mismatch: expected {exp}, got {actual[name]}")
+
+          assets_root = Path("/home/frappe/frappe-bench/assets")
+          assets_json = assets_root / "assets.json"
+          if not assets_json.is_file():
+              raise SystemExit("Missing assets/assets.json")
+
+          manifest = json.loads(assets_json.read_text(encoding="utf-8"))
+          for key in ("hrms.bundle.js", "hrms.bundle.css", "erpnext.bundle.js"):
+              if key not in manifest:
+                  hrms_keys = [k for k in manifest if "hrms" in k]
+                  raise SystemExit(f"Missing {key} in assets.json (hrms keys: {hrms_keys})")
+              rel_path = manifest[key].lstrip("/")
+              if rel_path.startswith("assets/"):
+                  rel_path = rel_path[len("assets/"):]
+              asset_file = assets_root / rel_path
+              if not asset_file.is_file():
+                  raise SystemExit(f"Missing compiled asset for {key}: {asset_file}")
+              print(f"Verified asset {key} -> {asset_file}")
+          PY
+
+      - name: End-to-end production-parity HRMS install and HTTP health check
+        if: matrix.arch == 'amd64'
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          IMAGE="local/jnm-erp:test-${{ matrix.arch }}"
+          NET="jnm-test-net"
+          VOL="jnm-test-sites"
+
+          docker network create "$NET"
+          docker volume create "$VOL"
+
+          docker run -d --name jnm-test-db --network "$NET" \
+            -e MARIADB_ROOT_PASSWORD=admin \
+            mariadb:11.8 \
+            --character-set-server=utf8mb4 \
+            --collation-server=utf8mb4_unicode_ci \
+            --skip-character-set-client-handshake \
+            --innodb-snapshot-isolation=OFF
+
+          docker run -d --name jnm-test-redis-cache --network "$NET" redis:8.6-alpine
+          docker run -d --name jnm-test-redis-queue --network "$NET" redis:8.6-alpine
+
+          echo "Waiting for MariaDB..."
+          for _ in $(seq 1 30); do
+            if docker exec jnm-test-db healthcheck.sh --connect --innodb_initialized >/dev/null 2>&1; then
+              break
+            fi
+            sleep 2
+          done
+          docker exec jnm-test-db healthcheck.sh --connect --innodb_initialized
+
+          echo "Running configurator..."
+          docker run --rm --network "$NET" -v "$VOL:/home/frappe/frappe-bench/sites" "$IMAGE" \
+            bash -c '
+              ls -1 apps > sites/apps.txt
+              bench set-config -g db_host jnm-test-db
+              bench set-config -gp db_port 3306
+              bench set-config -g redis_cache "redis://jnm-test-redis-cache:6379"
+              bench set-config -g redis_queue "redis://jnm-test-redis-queue:6379"
+              bench set-config -g redis_socketio "redis://jnm-test-redis-queue:6379"
+              bench set-config -gp socketio_port 9000
+              bench set-config -g chromium_path /usr/lib/chromium/chromium-headless-shell
+              cat sites/apps.txt
+              grep -qx "frappe" sites/apps.txt
+              grep -qx "erpnext" sites/apps.txt
+              grep -qx "hrms" sites/apps.txt
+            '
+
+          echo "Creating ERPNext site (simulating existing production site)..."
+          docker run --rm --network "$NET" -v "$VOL:/home/frappe/frappe-bench/sites" "$IMAGE" \
+            bench new-site \
+              --mariadb-user-host-login-scope=% \
+              --db-root-username=root \
+              --db-root-password=admin \
+              --admin-password=admin \
+              --install-app erpnext \
+              --set-default test.local
+
+          echo "Installing HRMS onto existing ERPNext site..."
+          docker run --rm --network "$NET" -v "$VOL:/home/frappe/frappe-bench/sites" "$IMAGE" \
+            bash -ec '
+              bench --site test.local set-maintenance-mode on
+              bench --site test.local install-app hrms
+              bench --site test.local migrate
+              bench --site test.local clear-cache
+              bench --site test.local clear-website-cache
+              bench --site test.local set-maintenance-mode off
+              apps_out=$(bench --site test.local list-apps)
+              echo "$apps_out"
+              grep -q "frappe" <<< "$apps_out"
+              grep -q "erpnext" <<< "$apps_out"
+              grep -q "hrms" <<< "$apps_out"
+            '
+
+          echo "Starting backend, websocket, and frontend..."
+          docker run -d --name jnm-test-backend --network "$NET" \
+            -v "$VOL:/home/frappe/frappe-bench/sites" \
+            -e GUNICORN_WORKERS=2 \
+            -e GUNICORN_THREADS=4 \
+            -e GUNICORN_TIMEOUT=120 \
+            "$IMAGE"
+
+          docker run -d --name jnm-test-websocket --network "$NET" \
+            -v "$VOL:/home/frappe/frappe-bench/sites" \
+            "$IMAGE" \
+            node /home/frappe/frappe-bench/apps/frappe/socketio.js
+
+          docker run -d --name jnm-test-frontend --network "$NET" \
+            -v "$VOL:/home/frappe/frappe-bench/sites" \
+            -p 127.0.0.1:18080:8080 \
+            -e BACKEND=jnm-test-backend:8000 \
+            -e SOCKETIO=jnm-test-websocket:9000 \
+            -e 'FRAPPE_SITE_NAME_HEADER=$host' \
+            -e NGINX_LISTEN_PORT=8080 \
+            "$IMAGE" \
+            nginx-entrypoint.sh
+
+          echo "Waiting for backend ping..."
+          ping_ok=0
+          for _ in $(seq 1 30); do
+            if curl -fsS -H "Host: test.local" http://127.0.0.1:18080/api/method/ping | grep -q "pong"; then
+              ping_ok=1
+              break
+            fi
+            sleep 2
+          done
+
+          if [ "$ping_ok" -ne 1 ]; then
+            echo "Backend ping failed!" >&2
+            docker logs jnm-test-backend >&2 || true
+            docker logs jnm-test-frontend >&2 || true
+            exit 1
+          fi
+
+          hrms_bundle_path=$(docker run --rm --entrypoint python3 "$IMAGE" -c \
+            'import json; print(json.load(open("/home/frappe/frappe-bench/assets/assets.json"))["hrms.bundle.js"])')
+
+          for route in /login /hrms /roster /assets/hrms/images/frappe-hr-logo.svg "$hrms_bundle_path"; do
+            code=$(curl -sS -o /dev/null -w "%{http_code}" -H "Host: test.local" "http://127.0.0.1:18080${route}")
+            echo "GET $route -> HTTP $code"
+            if [ "$code" != "200" ]; then
+              echo "Unexpected HTTP status $code for $route" >&2
+              docker logs jnm-test-backend >&2 || true
+              docker logs jnm-test-frontend >&2 || true
+              exit 1
+            fi
+          done
+
+      - name: Cleanup end-to-end test containers
+        if: always() && matrix.arch == 'amd64'
+        shell: bash
+        run: |
+          docker rm -f jnm-test-frontend jnm-test-websocket jnm-test-backend \
+            jnm-test-redis-queue jnm-test-redis-cache jnm-test-db >/dev/null 2>&1 || true
+          docker network rm jnm-test-net >/dev/null 2>&1 || true
+          docker volume rm jnm-test-sites >/dev/null 2>&1 || true
+
+      - name: Login to GHCR
+        if: env.SHOULD_PUSH == 'true'
+        uses: docker/login-action@v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Push architecture image by digest
+        id: push_digest
+        if: env.SHOULD_PUSH == 'true'
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: images/layered/Containerfile
+          platforms: linux/${{ matrix.arch }}
+          build-args: |
+            FRAPPE_IMAGE_PREFIX=frappe
+            FRAPPE_PATH=https://github.com/frappe/frappe
+            FRAPPE_BRANCH=${{ env.FRAPPE_BRANCH }}
+            CACHE_BUST=${{ env.CACHE_BUST }}
+          secret-files: |
+            apps_json=apps.json
+          cache-from: type=gha,scope=jnm-erp-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=jnm-erp-${{ matrix.arch }}
+          outputs: type=image,name=${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=true
+
+      - name: Save architecture digest
+        if: env.SHOULD_PUSH == 'true'
+        shell: bash
+        run: |
+          mkdir -p digests
+          printf '%s\n' "${{ steps.push_digest.outputs.digest }}" > "digests/${{ matrix.arch }}.txt"
+
+      - name: Upload architecture digest
+        if: env.SHOULD_PUSH == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: digest-${{ matrix.arch }}
+          path: digests/${{ matrix.arch }}.txt
+          if-no-files-found: error
+
+  publish-manifest:
+    name: Publish multi-arch manifest
+    needs: build-and-verify
+    if: github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || inputs.push)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Setup Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Login to GHCR
+        uses: docker/login-action@v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Download amd64 digest
+        uses: actions/download-artifact@v4
+        with:
+          name: digest-amd64
+          path: digests/amd64
+
+      - name: Download arm64 digest
+        uses: actions/download-artifact@v4
+        with:
+          name: digest-arm64
+          path: digests/arm64
+
+      - name: Create and inspect multi-arch tags
+        shell: bash
+        env:
+          INPUT_IMAGE_TAG: ${{ inputs.image_tag }}
+        run: |
+          IMAGE_NAME="ghcr.io/$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
+          IMAGE_TAG="${INPUT_IMAGE_TAG:-v16.63.0-hrms-v16.61.0}"
+          ROLLING_TAG="v16-hrms"
+          AMD64_DIGEST=$(cat digests/amd64/amd64.txt)
+          ARM64_DIGEST=$(cat digests/arm64/arm64.txt)
+
+          docker buildx imagetools create \
+            -t "${IMAGE_NAME}:${IMAGE_TAG}" \
+            -t "${IMAGE_NAME}:${ROLLING_TAG}" \
+            "${IMAGE_NAME}@${AMD64_DIGEST}" \
+            "${IMAGE_NAME}@${ARM64_DIGEST}"
+
+          docker buildx imagetools inspect "${IMAGE_NAME}:${IMAGE_TAG}"
